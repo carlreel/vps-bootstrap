@@ -666,3 +666,15 @@ python socks_speed.py <socks_port> proof.ovh.net 443 /files/1Gb.dat 60
 - **SSH/远程桌面/长连接**：`🔁 连接保持`，避免中途换节点断线；它不保证速度。
 
 **验证方式**：在 Clash Verge 里重载 profile 后，API `GET /proxies` 应看到 `♻️ 自动选择`、`⚡ 双线并发`、`🔁 连接保持` 三组，成员都只有两个 UDP 节点；主组当前选中 `♻️ 自动选择`。配置脚本修改后必须重载 profile 才会加载。
+
+### 10.4 订阅文件侧同步（2026-12-15 20:07 CST）
+
+**之前的坑**：三组模式最初只写在本机 Clash Verge 的 profile 级 Script 扩展里；局域网另一台电脑更新订阅后拿不到组，因为服务端 `/etc/s-box/clmi.yaml`（webroot 里对应 `clmi.yaml` 的软链接）还是旧的 7 节点自动选择/负载均衡。
+
+**已同步到服务端订阅源**：
+
+- `/etc/s-box/clmi.yaml`：`proxy-groups` 重建为三组——`♻️ 自动选择`（url-test，60s，tolerance 0，仅 hy2/tuic）、`⚡ 双线并发`（load-balance round-robin，仅 hy2/tuic）、`🔁 连接保持`（fallback，hy2→tuic）；分类组默认首项改为自动；主组默认自动。移除旧的 `🔯 负载均衡`。
+- `/etc/s-box/sbox.json`：`auto`(urltest) 也改为仅 `hy2-server1` / `tuic5-server1`（60s，tolerance 0），`proxy` selector 默认 `auto` 并把两个 UDP 节点排前。
+- `jhsub.txt` / `jhsub-lite.txt` 是节点 URI 列表，没有代理组概念，不需要也不能写三组模式；Clash 系请用 `clmi.yaml`。
+- 入口 A（公网 443）与入口 B（Tailscale 8080）指向同一个 `/root/websbox/<UUID>/`，两边的 `clmi.yaml` 等文件是同一组软链接；改服务端文件两边同时生效。验证两入口下载的 `clmi.yaml` SHA256 一致，`mihomo -t` 通过，`sing-box check` 通过。
+- 备份：`/root/.vps-bootstrap/backups/clmi.yaml.bak-20261215T120728Z`、`/root/.vps-bootstrap/backups/sbox.json.bak-20261215T120828Z`。
