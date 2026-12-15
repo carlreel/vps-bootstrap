@@ -558,11 +558,31 @@ server {
 NGINX
   fi
 
+  # 开机竞态（2026-12-15 实测）：tailscaled 启动晚于 nginx 时，listen $tsip:8080 会报
+  # "bind() to <tsip>:8080 failed (99: Cannot assign requested address)"，nginx 开机即 failed，
+  # 公网 443 与 8080 两个订阅入口会一起挂。用 drop-in 等 tailscale0 拿到 IPv4 地址再启动。
+  if [ -n "$tsip" ]; then
+    mkdir -p /etc/systemd/system/nginx.service.d
+    backup /etc/systemd/system/nginx.service.d/10-tailscale-wait.conf >/dev/null 2>&1 || true
+    cat > /etc/systemd/system/nginx.service.d/10-tailscale-wait.conf <<'UNIT'
+[Unit]
+After=tailscaled.service network-online.target
+Wants=network-online.target tailscaled.service
+
+[Service]
+Restart=on-failure
+RestartSec=3
+ExecStartPre=/bin/sh -c 'for i in $(seq 1 90); do ip -4 addr show dev tailscale0 2>/dev/null | grep -q "inet " && exit 0; sleep 1; done; echo "tailscale0 address not ready" >&2; exit 1'
+UNIT
+    systemctl daemon-reload
+  fi
+
   ln -sf /etc/nginx/sites-available/vbs /etc/nginx/sites-enabled/vbs
   rm -f /etc/nginx/sites-enabled/default
   nginx -t 2>&1 | tail -3 || die "nginx 配置错误"
-  systemctl enable --now nginx
-  systemctl reload nginx
+  systemctl enable nginx
+  systemctl reset-failed nginx 2>/dev/null || true
+  systemctl restart nginx
 
   # 终止 busybox httpd
   pkill -f "busybox httpd" 2>/dev/null && ok "已终止 busybox httpd" || true

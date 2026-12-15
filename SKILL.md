@@ -231,7 +231,7 @@ bash vps-bootstrap.sh argo token=eyJh...
 ```bash
 bash vps-bootstrap.sh subscription user=sub pass=<可选>
 ```
-- **脚本做**：装 nginx + htpasswd → 443 SSL + Basic Auth → **额外开一个只绑 Tailscale IP 的 8080** → 杀 busybox httpd → 清 crontab
+- **脚本做**：装 nginx + htpasswd → 443 SSL + Basic Auth → **额外开一个只绑 Tailscale IP 的 8080** → 写 nginx systemd drop-in（等 `tailscale0` 就绪，防开机 `bind() 100.x:8080 failed (99)` 连带 443 一起挂）→ 杀 busybox httpd → 清 crontab
 - **为什么要有 8080**：路线②下公网 443 从国内也拉不到，Tailscale 入口是唯一能"未连代理时拉订阅"的通道
 - **验证**：无密码 401 / 带密码 200
 - **交付给用户**：**两条入口 × 三种格式**，别只给一条（见步骤 7.5）
@@ -509,12 +509,15 @@ rules:
 | TCP 通，但所有节点 >1.5s | 出口 QoS 限速 | 端口跳跃；换协议；换 CDN |
 | **单节点 ERR，TCP 通，同 IP 换 SNI 正常** | **域名被 SNI 封锁** | 换 hostname（PLAYBOOK 8.3） |
 | Tailscale `NoState` / Relay 不同城 | 客户端没起 / 打洞失败 | 重启客户端；只当管理通道 |
+| **两个订阅入口（443 和 8080）同时拉不动，nginx 自开机 failed** | **开机竞态：nginx 先于 tailscaled，`bind() 100.x:8080 failed (99)`** | 装 drop-in 等 `tailscale0`（PLAYBOOK 10.1，脚本已内置） |
+| **hy2 单节点周期锯齿（冲高→近 0→恢复），出口/CPU 正常** | 高 RTT + 丢包路径下 hy2 拥塞控制（非达量限速） | 切 TUIC 等 BBR 协议；见 PLAYBOOK 10.2 |
 
 ### 10.3 修完必须回写状态
 
 ```bash
 # 服务器：让下一个接手的 AI 看到正确域名
 cd /root/.vps-bootstrap && sed -i 's/^R_ARGO_DOMAIN=.*/R_ARGO_DOMAIN=<新域名>/' state.env
+# 服务器：/root/.vps-bootstrap/docs/STATE-NOTES.md 追加当天记录（诊断数字 + 改了什么 + 备份路径）
 # 本地仓库：更新 PLAYBOOK 第 8.6 节的复盘表（日期 + 出口 IP + 结论）
 ```
 

@@ -177,6 +177,8 @@ server {
 
 这样国内客户端在**还没连上代理时**也能拉到订阅（前提：Tailscale 已连通）。
 
+⚠️ **开机竞态（2026-12-15 实际踩到，必须同时装 drop-in）**：`listen <TailscaleIP>:8080` 在开机时可能早于 tailscaled 就绪 → `nginx: [emerg] bind() to 100.x.y.z:8080 failed (99: Cannot assign requested address)` → nginx 整个进程 failed，**公网 443 和 8080 两个订阅入口一起挂**（不是被封、不是密码错、不是证书过期）。用 systemd drop-in 等 `tailscale0` 拿到 IPv4 地址后再启动：见 §10.1；`vps-bootstrap.sh subscription` 已内置。
+
 ### 3.8 Cloudflare Tunnel（路线 ② 的 TCP 出路）
 ```bash
 cloudflared service install <TOKEN>
@@ -454,7 +456,7 @@ bash /root/vps-bootstrap.sh links [--bare|--json|--no-check]
 ```
 ==============================================================================
  CloudCone VPS  订阅链接一览
- 2026-11-24 11:45   UUID xxxxxxxx-****-****-****-************
+ 2026-11-24 11:45   UUID <uuid-前8位>-****-****-****-************
 ==============================================================================
 
  [OK] 入口 A · 公网 443
@@ -541,3 +543,96 @@ R_TAILSCALE=100.x.x.x               # Tailscale 入口 IP
 R_SUB_UUID=<uuid>                   # 订阅路径里的 UUID（缺了脚本会自己找并回填）
 R_SUBSCRIPTION="user:pass"          # Basic Auth
 ```
+
+---
+
+## 10. 2026-12-15 复盘：订阅双入口全挂（nginx 开机竞态）+ hy2 速率波浪
+
+### 10.1 订阅两个入口一起挂：nginx 开机竞态
+
+**症状**：公网 443 与 Tailscale 8080 两个订阅入口同时拉不动；`systemctl status nginx` 显示**自开机起 failed**（不是我们重启后才坏的）。
+
+```bash
+journalctl -u nginx -b --no-pager | grep -Ei 'bind|emerg'
+# nginx: [emerg] bind() to 100.x.y.z:8080 failed (99: Cannot assign requested address)
+```
+
+**根因**：nginx 站点里有 `listen <TailscaleIP>:8080`。开机时 nginx 先启动，tailscaled 几秒后才把 IP 配到 `tailscale0` 上 → bind 失败 → nginx 进程退出（**443 也一起哑**）。本机实测：2026-12-10 00:37:16 UTC nginx 启动，00:37:32 UTC tailscaled 才起。
+
+**修复**（要开机生效，不能只手动 `start` 一次）：
+
+```bash
+mkdir -p /etc/systemd/system/nginx.service.d
+cat > /etc/systemd/system/nginx.service.d/10-tailscale-wait.conf <<'EOF'
+[Unit]
+After=tailscaled.service network-online.target
+Wants=network-online.target tailscaled.service
+
+[Service]
+Restart=on-failure
+RestartSec=3
+ExecStartPre=/bin/sh -c 'for i in $(seq 1 90); do ip -4 addr show dev tailscale0 2>/dev/null | grep -q "inet " && exit 0; sleep 1; done; echo "tailscale0 address not ready" >&2; exit 1'
+EOF
+systemctl daemon-reload
+systemctl reset-failed nginx
+systemctl restart nginx
+systemctl is-active nginx
+ss -lntp | grep -E ':(443|8080)\b'
+```
+
+**验证两个入口**（带 Basic Auth 拉 `clmi.yaml` 应 200；无密码应 401）：
+
+```bash
+curl -sk -o /dev/null -w 'https443=%{http_code}\n' -u "$R_SUBSCRIPTION" \
+  --resolve <域名>:443:127.0.0.1 "https://<域名>/<UUID>/clmi.yaml"
+curl -s -o /dev/null -w 'tailscale8080=%{http_code}\n' -u "$R_SUBSCRIPTION" \
+  "http://100.x.y.z:8080/<UUID>/clmi.yaml"
+```
+
+**已落地**：`vps-bootstrap.sh subscription` 现在会自动写这个 drop-in（有 `R_TAILSCALE` 才装）；老部署按上面步骤补装。备份：`/root/.vps-bootstrap/backups/nginx-systemd-<ts>.tgz`、`/etc/nginx/sites-available/sub.bak-<ts>`。
+
+**教训**：只要订阅站点监听了 Tailscale IP，nginx 就依赖 tailscaled 的启动顺序；「两个入口一起 401/超时」先看 nginx 是不是 failed——别往「被运营商封了」方向猜。
+
+### 10.2 hy2 节点流量波浪：不是出口限流
+
+**用户描述**：hy2 用一会儿就停、过一会儿恢复，流量图规则波浪，高峰很短（怀疑出口/流量配额限速）。
+
+**2026-12-15 18:10–19:15 CST 实测**（中国移动家宽 → CloudCone 洛杉矶 VPS，真实 IP 略）：
+
+| 测项 | 结果 |
+|---|---|
+| 服务器直连下载（proof.ovh.net 1GB，不走代理） | 1073.7MB / 48.7s ≈ **228 Mbps 持续**，无骤停 |
+| 本机→VPS ICMP（40 包） | RTT 395–420ms（均 414ms），**10% 丢包** |
+| hy2 BBR + 端口跳跃（75s） | 350.3MB，均 **37.2 Mbps**，min 0.6 / max 66.6，<10Mbps 4/56 秒（明显锯齿） |
+| hy2 去掉端口跳跃（60s） | 均 34.6 Mbps → **端口跳跃无关** |
+| hy2 Brutal down 50 / 100 Mbps（各 60s） | 均 32.8 / 34.6 Mbps → **不是带宽填错** |
+| TUIC BBR（75s / 240s） | 均 **57.8 / 63.5 Mbps**，240s 拉 1907.6MB 无「达量停机/限速」 |
+| VLESS REALITY（75s） | 均 7.9 Mbps → 这条路径 TCP 极差 |
+| 服务器 CPU（hy2 120s 压测中） | sing-box 6.4–9.6%（1C1G），非瓶颈 |
+| `/proc/net/snmp` Udp RcvbufErrors | 压测期间 27782→27782 不增；SndbufErrors 8762→9215 |
+
+> ⚠️ 读 `/proc/net/snmp` 的坑：第二行第 1 字段是 `Udp:`，所以 InDatagrams=$2、InErrors=$4、**OutDatagrams=$5、RcvbufErrors=$6**、SndbufErrors=$7。把 $5 当 RcvbufErrors 会误判「缓冲丢包」。
+
+**结论**：不是服务器出口限流、不是 CPU、不是端口跳跃、不是服务端流量配额；是 **中国移动→洛杉矶 ~414ms RTT + ~10% 丢包路径下，hy2 的拥塞控制（BBR/Brutal）产生锯齿**（同一路径 TUIC BBR 约 2 倍且更平滑，TCP VLESS 只有 8 Mbps）。用户看到的「冲高→停一会→恢复」就是 hy2 的锯齿。
+
+**已做的修复/缓解**：
+
+1. **客户端主节点**：Clash Verge 的 `🌍 选择代理节点` 从 `hysteria2-server1` 切到 `tuic5-server1`（Verge UI 里选，或内核 API `PUT /proxies/<组名>` 改；同时把 `profiles.yaml` 里该 profile 的 `selected.now` 同步改掉，防 Verge 下次写回旧值）。
+2. **`profiles/Merge.yaml` 的 `🇺🇸 VPS-HY2` 去掉 `up: "50 Mbps"` / `down: "200 Mbps"`**：200Mbps 远超该路径 ~35Mbps 的实际承载，选到它就是持续过冲丢包；不设即 BBR。（订阅规则末尾 `MATCH,🌍 选择代理节点` 用的其实是订阅内 `hysteria2-server1`，`我的VPS` 组默认不参与）
+3. **服务器**：`/etc/sysctl.d/99-hysteria-udp-buffers.conf` → `net.core.rmem_max=16777216`、`net.core.wmem_max=16777216`；`/etc/s-box/sb.json` 的 hysteria2 inbound 设 `ignore_client_bandwidth: true`（无视客户端自报带宽，强制 BBR），`sing-box check -c /etc/s-box/sb.json` 通过后 `systemctl restart sing-box`。备份：`/root/.vps-bootstrap/backups/sb.json.bak-20261215T110612Z`。
+4. 服务器有每日 **UTC 01:00（CST 09:00）cron 重启 sing-box**（`0 1 * * * systemctl restart sing-box;rc-service sing-box restart`）——早上若正好看到短暂断流是它。
+
+**复测命令**：
+
+```bash
+# 服务器测直连出口（不走代理；cloudflare speed 接口会 403，用 proof.ovh.net）
+python3 /root/measure_net.py https://proof.ovh.net/files/1Gb.dat 60
+# 本机经某个 SOCKS 入口逐秒测速（socks_speed.py 的 SOCKS5 握手后要先做 TLS 再发 GET）
+python socks_speed.py <socks_port> proof.ovh.net 443 /files/1Gb.dat 60
+```
+
+**教训**：
+- **同一路径上换协议 > 调参数**：TUIC 在这条 10% 丢包链路上明显优于 hy2；hy2 的 BBR/Brutal 参数都试过（nohop / 50 / 100），没有改善。
+- **先分离「服务器出口」和「客户端路径」**：服务器直连 228 Mbps 稳定、CPU <10%、无 tc/iptables 限速，就别再往「服务商达量断网」猜。
+- **hy2 的「冲高→掉到底」是拥塞控制行为，不是被运营商「达量断网」**：TUIC 连续 4 分钟拉 1.9GB 无停机。
+- **晚高峰单次 speedtest 不能下结论**：19:00 CST 之后 TCP 只剩几 Mbps，同一时段服务器直连出口正常。
