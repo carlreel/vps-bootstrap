@@ -613,6 +613,8 @@ curl -s -o /dev/null -w 'tailscale8080=%{http_code}\n' -u "$R_SUBSCRIPTION" \
 
 > ⚠️ 读 `/proc/net/snmp` 的坑：第二行第 1 字段是 `Udp:`，所以 InDatagrams=$2、InErrors=$4、**OutDatagrams=$5、RcvbufErrors=$6**、SndbufErrors=$7。把 $5 当 RcvbufErrors 会误判「缓冲丢包」。
 
+**2026-12-15 19:35 CST 晚高峰复测**（同一台机器、同一份订阅，7 个节点各测 20s）：所有节点都返回 HTTP 200，但吞吐严重分层——TCP 系：vless **0.9**、vmess-ws **0.7**、anytls **1.2**、argo-tls **3.2**、argo-http **1.4** Mbps；UDP 系：hy2 **22.9**、tuic **22.2** Mbps。同时服务器直连出口仍有 **140–228 Mbps**、ICMP 仍 10% 丢包 / 415ms。→ 其他节点不是坏了，是跨境路径丢包对 TCP 的惩罚；晚高峰 TCP 只剩 1–3 Mbps，UDP 协议才可用。
+
 **结论**：不是服务器出口限流、不是 CPU、不是端口跳跃、不是服务端流量配额；是 **中国移动→洛杉矶 ~414ms RTT + ~10% 丢包路径下，hy2 的拥塞控制（BBR/Brutal）产生锯齿**（同一路径 TUIC BBR 约 2 倍且更平滑，TCP VLESS 只有 8 Mbps）。用户看到的「冲高→停一会→恢复」就是 hy2 的锯齿。
 
 **已做的修复/缓解**：

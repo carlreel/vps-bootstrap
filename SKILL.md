@@ -511,6 +511,7 @@ rules:
 | Tailscale `NoState` / Relay 不同城 | 客户端没起 / 打洞失败 | 重启客户端；只当管理通道 |
 | **两个订阅入口（443 和 8080）同时拉不动，nginx 自开机 failed** | **开机竞态：nginx 先于 tailscaled，`bind() 100.x:8080 failed (99)`** | 装 drop-in 等 `tailscale0`（PLAYBOOK 10.1，脚本已内置） |
 | **hy2 单节点周期锯齿（冲高→近 0→恢复），出口/CPU 正常** | 高 RTT + 丢包路径下 hy2 拥塞控制（非达量限速） | 切 TUIC 等 BBR 协议；见 PLAYBOOK 10.2 |
+| **所有 TCP 节点都慢（<3Mbps），UDP 的 hy2/TUIC 正常** | 跨境路径丢包 + 高 RTT 惩罚 TCP；不是节点坏/服务器限速 | 用 UDP 协议为主；TCP 节点只作备用 |
 
 ### 10.3 修完必须回写状态
 
