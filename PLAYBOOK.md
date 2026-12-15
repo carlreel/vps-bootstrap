@@ -621,6 +621,7 @@ curl -s -o /dev/null -w 'tailscale8080=%{http_code}\n' -u "$R_SUBSCRIPTION" \
 
 1. **客户端主节点**：Clash Verge 的 `🌍 选择代理节点` 从 `hysteria2-server1` 切到 `tuic5-server1`（Verge UI 里选，或内核 API `PUT /proxies/<组名>` 改；同时把 `profiles.yaml` 里该 profile 的 `selected.now` 同步改掉，防 Verge 下次写回旧值）。
 2. **`profiles/Merge.yaml` 的 `🇺🇸 VPS-HY2` 去掉 `up: "50 Mbps"` / `down: "200 Mbps"`**：200Mbps 远超该路径 ~35Mbps 的实际承载，选到它就是持续过冲丢包；不设即 BBR。（订阅规则末尾 `MATCH,🌍 选择代理节点` 用的其实是订阅内 `hysteria2-server1`，`我的VPS` 组默认不参与）
+   - ⚠️ **先确认改的文件真的生效**（2026-12-15 实测）：Clash Verge 新版对每个 remote profile 有独立的 `option.merge / option.script / option.groups` 扩展文件；全局 `profiles/Merge.yaml` 里的 `prepend-proxies` 可能根本没有进入 live 配置。改完用内核 API `GET /proxies` 看目标组是否真的出现；没出现就改 profile 级扩展（本机当前用的是 profile 级 Script 扩展），不要只看文件内容。
 3. **服务器**：`/etc/sysctl.d/99-hysteria-udp-buffers.conf` → `net.core.rmem_max=16777216`、`net.core.wmem_max=16777216`；`/etc/s-box/sb.json` 的 hysteria2 inbound 设 `ignore_client_bandwidth: true`（无视客户端自报带宽，强制 BBR），`sing-box check -c /etc/s-box/sb.json` 通过后 `systemctl restart sing-box`。备份：`/root/.vps-bootstrap/backups/sb.json.bak-20261215T110612Z`。
 4. 服务器有每日 **UTC 01:00（CST 09:00）cron 重启 sing-box**（`0 1 * * * systemctl restart sing-box;rc-service sing-box restart`）——早上若正好看到短暂断流是它。
 
@@ -638,3 +639,29 @@ python socks_speed.py <socks_port> proof.ovh.net 443 /files/1Gb.dat 60
 - **先分离「服务器出口」和「客户端路径」**：服务器直连 228 Mbps 稳定、CPU <10%、无 tc/iptables 限速，就别再往「服务商达量断网」猜。
 - **hy2 的「冲高→掉到底」是拥塞控制行为，不是被运营商「达量断网」**：TUIC 连续 4 分钟拉 1.9GB 无停机。
 - **晚高峰单次 speedtest 不能下结论**：19:00 CST 之后 TCP 只剩几 Mbps，同一时段服务器直连出口正常。
+
+### 10.3 客户端选路模式：自动 / 稳定 / 低延迟（2026-12-15 晚）
+
+**原则**：这条路径只有两个 UDP 节点值得用——`hysteria2-server1` 和 `tuic5-server1`；TCP 节点（vless / vmess / anytls / argo）只能当兜底，不要放进自动测速或负载均衡。
+
+- **不要用订阅自带的「负载均衡」**（`round-robin`）：它在 7 个节点之间轮询，包含 1–3Mbps 的慢节点；单条视频连接也不会因为它变快，反而更容易抖动/断流。
+- **不要用订阅自带的「自动选择」**：它把 7 个节点一起 url-test，慢节点可能被选中。
+- 推荐在 Clash Verge 的 **profile 级 Script 扩展**（或等价配置）里建立三组，只包含上面两个 UDP 节点：
+
+| 模式 | 类型 | 参数 | 适用场景 |
+|---|---|---|---|
+| ♻️ 自动选择 | `url-test` | 每 180s 测一次，tolerance 30，取低延迟 | 日常浏览、短视频、普通下载（默认推荐） |
+| 🔁 稳定优先 | `fallback` | 每 60s 健康检查；顺序 hy2 → tuic | 长视频、4K、长时间下载（避免中途切节点） |
+| 🎮 低延迟 | `url-test` | 每 60s 测一次，tolerance 0 | 游戏/语音（切换更敏感） |
+
+主组 `🌍 选择代理节点` 把这三个模式放在最上面，默认选 `♻️ 自动选择`；`🎬 流媒体` 可选 `🔁 稳定优先`，`🤖 AI服务` 可选 `♻️ 自动选择`，`💬 社交` 跟随主组。
+
+**时间/场景经验**（不是硬编码时间表，健康检查自动适配比固定时间表可靠）：
+
+- **早上/低负载**：UDP 节点通常最稳，`♻️ 自动选择` 或 `🔁 稳定优先` 都行；想省心就选自动。
+- **中午/下午**：波动开始变大，优先自动；看长视频/4K 切到稳定优先，别用负载均衡。
+- **晚高峰（约 19:00–23:00）**：实测两个 UDP 节点都跌到 ~22Mbps，4K（15–25Mbps）可能吃力；`🔁 稳定优先` 或直接选 hy2/tuic 手动切，别指望负载均衡叠加带宽（单流不叠加）。
+- **打游戏/语音**：选 `🎮 低延迟`，但这条路径 RTT 基线 ~415ms（洛杉矶），国外游戏仍然高延迟；国内游戏应走 `DIRECT`（订阅规则已有 `GEOSITE,CN` / `GEOIP,CN,DIRECT`）。国外游戏优先用支持 UDP 的 hy2/tuic，别用 TCP 节点。
+- **大文件下载**：`🔁 稳定优先` 更适合；如果只是测速/短任务，自动即可。
+
+**验证方式**：改完后用 Clash 内核 API `GET /proxies` 看 `♻️ 自动选择`、`🔁 稳定优先`、`🎮 低延迟` 是否出现、成员是否只有两个 UDP 节点；再看主组当前选择是否为 `♻️ 自动选择`。如果修改的是 Verge 的 Script 扩展，需要在 Clash Verge 里重新加载/重载 profile 后才生效。
